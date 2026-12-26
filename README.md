@@ -1,14 +1,21 @@
-# Free Rider v0.3 — automatic vocal gain rider (The Ecosystem)
+# Free Rider v0.3.1 — automatic vocal gain rider (The Ecosystem)
 
-A clone of Waves Vocal Rider's behaviour: JUCE, VST3 + AU, native on Apple Silicon
-(universal binary), **zero latency**, mono or stereo in one plugin, music sidechain.
+A clone of Waves Vocal Rider's behaviour: JUCE, VST3 + AU, universal binary (Intel and
+Apple Silicon), **zero latency**, mono or stereo in one plugin, music sidechain.
+
+**Runs on macOS 10.15 Catalina and later** (Intel Macs from 10.15, Apple Silicon from 11.0).
+v0.3.1 is v0.3 with only the build changed: same sound, same controls, same presets.
 
 ## Build (GitHub, same as the other plugins)
 
 1. Create a new GitHub repo (e.g. `free-rider`) and push this folder to it.
 2. The **Build Free Rider** workflow runs on every push (Actions tab). It fetches JUCE
-   8.0.4 itself and builds a universal VST3 + AU.
-3. Download the **FreeRider-macOS** artifact from the finished run and unzip it.
+   8.0.4 itself and builds a universal VST3 + AU for macOS 10.15 and later. It runs on
+   `macos-26` with Xcode 26 (Xcode 27 can't build for macOS older than 12), and fails
+   if the finished plug-in would need a newer macOS than 10.15 (Intel) / 11.0 (Apple Silicon).
+   Uploading through the GitHub website never updates `.github/workflows/build.yml`:
+   paste it there by hand when it changes.
+3. Download the **FreeRider-macOS-build-N** artifact from the finished run and unzip it.
 4. Copy `Free Rider.vst3` → `~/Library/Audio/Plug-Ins/VST3/` and `Free Rider.component` →
    `~/Library/Audio/Plug-Ins/Components/`.
 5. Clear the download quarantine, then rescan in Reaper:
@@ -16,7 +23,7 @@ A clone of Waves Vocal Rider's behaviour: JUCE, VST3 + AU, native on Apple Silic
    xattr -dr com.apple.quarantine "$HOME/Library/Audio/Plug-Ins/VST3/Free Rider.vst3" "$HOME/Library/Audio/Plug-Ins/Components/Free Rider.component"
    ```
 
-Local build instead: `cmake -B build -G Xcode && cmake --build build --config Release`.
+Local build instead: `cmake -B build -G Xcode -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 && cmake --build build --config Release`.
 
 ## Using it in Reaper
 

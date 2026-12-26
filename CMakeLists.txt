@@ -1,9 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
-project(FreeRider VERSION 0.3.0)
+
+# Minimum macOS: 10.15 Catalina (Intel). The Apple Silicon half is 11.0, the first
+# macOS that runs on Apple Silicon. This line must stay ABOVE project(), or CMake
+# ignores it and the plug-in only loads on the macOS of the build machine.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS")
+
+project(FreeRider VERSION 0.3.1)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS")
 
 # JUCE: use ./JUCE if present, otherwise fetch it.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
