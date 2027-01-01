@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Preset396 plugin="Free Rider" format="1" name="Wide Ride" category="Basic">
+  <Param id="rmin" value="-12"/>
+  <Param id="rmax" value="12"/>
+</Preset396>

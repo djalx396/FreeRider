@@ -52,6 +52,18 @@ enum P : int
     P_MSCALE,        // music lift scale
     P_SILRATE,       // glide toward Idle during digital silence (dB/s); detectors pause in silence
     P_G2,            // detection window (dB below recent peak) added per dB of Vocal Sens
+    // v0.4 (fitted to kit 1 + kit 2)
+    P_CRMIN,         // law offset per dB of Range Min below -6 (dB/dB)
+    P_CRMAX,         // law offset per dB of Range Max above +6 (dB/dB)
+    P_G3,            // gate threshold raised per dB of Vocal Sens below 0 (dB/dB)
+    P_GT,            // how much the gate threshold follows Target (1 = fully, 0 = absolute at -21)
+    P_MTT,           // how much the music knee follows Target (1 = fully)
+    P_MTS,           // music lift scale change per dB of Target above -21
+    P_KRNG,          // levelling slope change per dB of range span above 12
+    P_G2N,           // detection window per dB of Vocal Sens below 0 (P_G2 is above 0)
+    P_BELLF,         // detector bell frequency (Hz)
+    P_BELLQ,         // detector bell Q
+    P_LPF,           // detector low-pass (Hz; 0 = none)
     P_COUNT
 };
 
@@ -62,14 +74,16 @@ struct ModelSettings
     bool musicOff = false;   // Music Sensitivity at "Off"
 };
 
-// Fitted values (2026-11-10, mean |error| 0.66 dB, 15 Vocal Rider settings). Order as enum P.
+// Fitted values (2026-12-27, mean |error| 0.481 dB, 27 Vocal Rider settings: kit 1 48 kHz + kit 2 96 kHz). Order as enum P.
 static const double kFitted[P_COUNT] = {
-    100, 0, 10.5394, 3.4372, 130.642,
-    74.6307, -36.6418, 0.862737, 0.609085, 6.39445,
-    -33.4119, 0.000122555, 4.88168, 6.42927, 1496.64,
-    1793.78, 5.19843, 125.192, 47.1212, 30.3779,
-    4.49166, 1733.56, -14.7739, 5.13361, 1.22752,
-    3.95153, 0.804852 };
+    125, 4.5, 6.91007, 0.691308, 181.718,
+    10.7145, -32.5563, 0.761248, 2.7207, 11.9913,
+    -28.4174, 1.40874, 2.76855, 7.98743, 1351.17,
+    1132.84, 5.56599, 112.773, 38.2173, 1.07123,
+    26.5265, 2494.58, -16.5084, 4.82845, 1.21431,
+    3.8608, 0.900232, -0.157533, 0.0529451, 1.34265,
+    0.856014, 0.990667, 0.00798964, 0.0111325, 1.15659,
+    800, 0.7, 9000 };
 
 class RiderModel
 {
@@ -119,14 +133,16 @@ public:
         if (! s.musicOff && mDb > -100)
         {
             const double w = std::max (0.1, prm[P_MW]);
-            const double x = (mDb + s.msens - (s.target + 21.0) - prm[P_MX0]) / w;
-            liftDb = prm[P_MSCALE] * w * (x > 30 ? x : std::log1p (std::exp (x)));
+            const double x = (mDb + s.msens - prm[P_MTT] * (s.target + 21.0) - prm[P_MX0]) / w;
+            const double sc = std::max (0.0, prm[P_MSCALE] * (1.0 + prm[P_MTS] * (s.target + 21.0)));
+            liftDb = sc * w * (x > 30 ? x : std::log1p (std::exp (x)));
         }
 
         // gate (vocal activity)
         peak = std::max (lf, peak - pkDecPerStep);
-        const double thr = s.target + prm[P_G0] - prm[P_G1] * s.vsens;
-        const double window = std::max (0.5, prm[P_GREL] + prm[P_G2] * s.vsens);
+        const double thr = prm[P_GT] * s.target + (1.0 - prm[P_GT]) * -21.0 + prm[P_G0] - prm[P_G1] * s.vsens
+                         + prm[P_G3] * std::max (0.0, -s.vsens);
+        const double window = std::max (0.5, prm[P_GREL] + (s.vsens >= 0 ? prm[P_G2] : prm[P_G2N]) * s.vsens);
         const bool vocal = lf > thr && lf > peak - window;
         const int holdSteps = (int) std::lround ((s.fast ? prm[P_HOLD_F] : prm[P_HOLD_S]) * 1e-3 / dt);
         if (vocal) { holdLeft = holdSteps; active = true; holding = false; }
@@ -136,7 +152,9 @@ public:
         // fader
         if (vocal)
         {
-            const double want = law (prm[P_K] * (s.target + liftDb - levelDb) + prm[P_C], rmin, rmax);
+            const double k = std::max (0.05, prm[P_K] * (1.0 + prm[P_KRNG] * ((rmax - rmin) - 12.0)));
+            const double c = prm[P_C] + prm[P_CRMIN] * (-6.0 - rmin) + prm[P_CRMAX] * (rmax - 6.0);
+            const double want = law (k * (s.target + liftDb - levelDb) + c, rmin, rmax);
             if (want < fader) fader += (s.fast ? aDnF : aDnS) * (want - fader);
             else
             {

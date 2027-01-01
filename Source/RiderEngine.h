@@ -1,6 +1,7 @@
-// RiderEngine.h — Free Rider audio engine (v0.3)
+// RiderEngine.h — Free Rider audio engine (v0.4: 64-bit audio, for 396 Core)
 //
-// No JUCE dependency, so it can be tested offline. Zero latency.
+// No JUCE dependency, so it can be tested offline. Zero latency. In the plug-in it runs inside the 396 Core's
+// engine (FreeRiderEngine), which hands it the music sidechain and the ECO key, lined up with the audio.
 //
 //   vocal in ─► detector filters (HPF + 1.5 kHz bell, fitted) ─► power, averaged over the channels
 //   music sidechain ─► same filters ─► power
@@ -38,6 +39,13 @@ struct Biquad
         b0 = (1 + c) / 2 / a0; b1 = -(1 + c) / a0; b2 = b0;
         a1 = -2 * c / a0;      a2 = (1 - al) / a0;
     }
+    void setLowpass (double fs, double f0, double q)
+    {
+        const double w = 2 * kPi * f0 / fs, c = std::cos (w), al = std::sin (w) / (2 * q);
+        const double a0 = 1 + al;
+        b0 = (1 - c) / 2 / a0; b1 = (1 - c) / a0; b2 = b0;
+        a1 = -2 * c / a0;      a2 = (1 - al) / a0;
+    }
     void setBell (double fs, double f0, double gainDb, double q)
     {
         const double A = std::pow (10.0, gainDb / 40.0), w = 2 * kPi * f0 / fs;
@@ -60,17 +68,21 @@ struct Biquad
 };
 
 // Detector filters of the riding model: 2nd-order high-pass + bell at 1.5 kHz (Q 0.7).
+// v0.4: HPF, a bell and an optional low-pass, all fitted (Vocal Rider hears the mids louder than the lows and highs)
 struct DetectorFilter
 {
-    Biquad hp, bell;
-    void prepare (double fs, double hpf, double bellDb)
+    Biquad hp, bell, lp;
+    bool useLp = false;
+    void prepare (double fs, double hpf, double bellDb, double bellHz, double bellQ, double lpfHz)
     {
         hp.setHighpass (fs, std::clamp (hpf, 10.0, 0.45 * fs), 0.7071);
-        bell.setBell (fs, std::min (1500.0, 0.4 * fs), bellDb, 0.7);
+        bell.setBell (fs, std::min (bellHz, 0.4 * fs), bellDb, std::max (0.1, bellQ));
+        useLp = lpfHz > 0 && lpfHz < 0.45 * fs;
+        if (useLp) lp.setLowpass (fs, lpfHz, 0.7071);
         reset();
     }
-    void reset() { hp.reset(); bell.reset(); }
-    inline double process (double x) noexcept { return bell.process (hp.process (x)); }
+    void reset() { hp.reset(); bell.reset(); lp.reset(); }
+    inline double process (double x) noexcept { const double y = bell.process (hp.process (x)); return useLp ? lp.process (y) : y; }
 };
 
 // The ducker's key detector (unchanged from v0.2): HPF 100 Hz + 1.5 kHz +4 dB shelf.
@@ -114,6 +126,7 @@ struct Telemetry
     std::atomic<bool>  riding    { false };
     std::atomic<float> duckGrDb  { 0.f };     // ducker gain reduction (positive dB)
     std::atomic<float> keyDb     { -100.f };  // duck key level
+    std::atomic<float> faderDb   { 0.f };     // what the Rider Fader shows and WRITE records: the rider, or rider + duck (RIDE+DUCK)
 };
 
 class Engine
@@ -129,8 +142,8 @@ public:
         fs = sampleRate;
         chunk = std::max (1, (int) std::lround (fs / 1000.0));
         model.prepare ((double) chunk / fs);
-        for (auto& w : vocW) w.prepare (fs, prm[P_HPF], prm[P_BELL]);
-        for (auto& w : musW) w.prepare (fs, prm[P_HPF], prm[P_BELL]);
+        for (auto& w : vocW) w.prepare (fs, prm[P_HPF], prm[P_BELL], prm[P_BELLF], prm[P_BELLQ], prm[P_LPF]);
+        for (auto& w : musW) w.prepare (fs, prm[P_HPF], prm[P_BELL], prm[P_BELLF], prm[P_BELLQ], prm[P_LPF]);
         readCoef = 1.0 - std::exp (-1.0 / (kReadTau * fs));
         rangeDecayPerChunk = 3.0 * chunk / fs;   // range display relaxes 3 dB/s
         reset();
@@ -147,7 +160,9 @@ public:
     }
 
     // Process a block in place. sc may be null (no music sidechain).
-    void process (float* const* io, int numCh, const float* const* sc, int scCh, int n, const Settings& s, Telemetry* t)
+    // faderTrace (may be null): the fader applied to each sample, dB (the 396 Core's RIDE line)
+    void process (double* const* io, int numCh, const double* const* sc, int scCh, int n, const Settings& s, Telemetry* t,
+                  float* faderTrace = nullptr)
     {
         ModelSettings ms;
         ms.target = s.targetDb; ms.vsens = s.vocalSens; ms.msens = s.musicSens;
@@ -196,7 +211,8 @@ public:
             if (s.manual || s.mode == AutoMode::Read) appliedDb += readCoef * (dest - appliedDb);
             else                                      appliedDb = dest;
 
-            const float g = (float) std::exp (appliedDb * 0.11512925464970229); // ln(10)/20
+            if (faderTrace != nullptr) faderTrace[i] = (float) appliedDb;
+            const double g = std::exp (appliedDb * 0.11512925464970229); // ln(10)/20
             for (int c = 0; c < numCh; ++c) io[c][i] *= g;
         }
 
@@ -260,8 +276,9 @@ public:
     void reset() { for (auto& w : keyW) w.reset(); msG = msR = 0; grDb = 0; keyDb = -100; }
 
     // keyL/keyR may be null (no key: the duck lets go at the release speed).
-    void process (float* const* io, int numCh, const float* keyL, const float* keyR, int n,
-                  const DuckSettings& d, Telemetry* t)
+    // grOut (may be null, or have null channels): the reduction in dB per sample, for the 396 Core's GR meters
+    void process (double* const* io, int numCh, const double* keyL, const double* keyR, int n,
+                  const DuckSettings& d, Telemetry* t, float* const* grOut = nullptr)
     {
         if (d.attack != curAttack) setAttack (d.attack);
         const bool haveKey = d.on && keyL != nullptr;
@@ -281,9 +298,11 @@ public:
             grDb = std::clamp (keyDb - d.threshDb, 0.0, depth);
             if (grDb > 1e-4)
             {
-                const float g = (float) std::exp (-grDb * 0.11512925464970229);
+                const double g = std::exp (-grDb * 0.11512925464970229);
                 for (int c = 0; c < numCh; ++c) io[c][i] *= g;
             }
+            if (grOut != nullptr)
+                for (int c = 0; c < numCh; ++c) if (grOut[c] != nullptr) grOut[c][i] = (float) grDb;
         }
         if (t != nullptr)
         {
