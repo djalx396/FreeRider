@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Preset396 plugin="Free Rider" format="1" name="Duck Under Kick" category="Duck">
+  <Param id="duckdepth" value="4"/>
+  <Param id="duckthresh" value="-30"/>
+  <Param id="attack" value="1"/>
+</Preset396>

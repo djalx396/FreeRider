@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Preset396 plugin="Free Rider" format="1" name="Lead Over Dense Mix" category="Vocal">
+  <Param id="msens" value="6"/>
+  <Param id="rmin" value="-6"/>
+  <Param id="rmax" value="9"/>
+</Preset396>

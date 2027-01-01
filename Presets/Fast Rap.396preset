@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Preset396 plugin="Free Rider" format="1" name="Fast Rap" category="Vocal">
+  <Param id="attack" value="1"/>
+  <Param id="rmin" value="-9"/>
+  <Param id="rmax" value="6"/>
+</Preset396>

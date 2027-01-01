@@ -1,4 +1,11 @@
-// EcoBus.h — The Ecosystem Bus, layout v1.
+// EcoBus.h — The Ecosystem Bus, layout v1 (file revision 2, 2026-12).
+//
+// Revision 2 changes nothing in the memory layout, so it shares one bus with revision 1
+// (Free Rider v0.2) in the same DAW:
+//   * builds on Windows too: attach() there is attachWindows(), in EcoBusWindows.cpp
+//     (compile that file once into a Windows build);
+//   * bus keys A B C D E V as keys 25-30 next to channels 1-24 (Sender::setKey, read(),
+//     countSenders()). Revision-1 readers only look at channels 1-24, so they ignore them.
 //
 // One shared module for every Ecosystem plug-in (Console, FreeSpacer, Free Rider, ...).
 // Copy this folder unchanged into each project; plug-ins built from the same layout
@@ -32,16 +39,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include <thread>
+#if ! defined (_WIN32)
+ #include <fcntl.h>
+ #include <sys/file.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+#endif
 
 namespace eco {
 
 constexpr uint32_t kMagic         = 0x45434f31u;  // "ECO1"
 constexpr uint32_t kLayoutVersion = 1;
 constexpr int      kNumChannels   = 24;
+constexpr int      kBusKeyFirst   = 25;           // revision 2: bus keys A B C D E V = 25..30
+constexpr int      kNumBusKeys    = 6;
+constexpr int      kNumKeys       = kNumChannels + kNumBusKeys;
+inline const char* busKeyName (int key) { static const char* n[kNumBusKeys] = { "A", "B", "C", "D", "E", "V" };
+                                          return (key >= kBusKeyFirst && key < kBusKeyFirst + kNumBusKeys) ? n[key - kBusKeyFirst] : ""; }
 constexpr int      kNameLen       = 32;
 constexpr int      kSlots         = 64;           // concurrent senders per process
 constexpr int      kCapLog2       = 17;           // 131072 frames per sender ring
@@ -95,6 +110,20 @@ struct Shared
 };
 
 //==============================================================================
+#if defined (_WIN32)
+Shared* attachWindows();   // EcoBusWindows.cpp: the same scheme with VirtualAlloc, a named mutex and the process environment
+inline Shared* attach()
+{
+    static std::atomic<Shared*> cached { nullptr };
+    if (auto* s = cached.load (std::memory_order_acquire)) return s;
+    Shared* s = attachWindows();
+    if (s != nullptr && (s->magic.load (std::memory_order_acquire) != kMagic
+                         || s->version != kLayoutVersion || s->size != sizeof (Shared)))
+        s = nullptr;
+    cached.store (s, std::memory_order_release);
+    return s;
+}
+#else
 inline Shared* attach()
 {
     static std::atomic<Shared*> cached { nullptr };   // per binary; the bus itself is per process
@@ -133,6 +162,7 @@ inline Shared* attach()
     cached.store (s, std::memory_order_release);
     return s;
 }
+#endif
 
 inline uint64_t newInstanceId (Shared* s) { return s ? s->nextId.fetch_add (1) + 1 : 0; }
 
@@ -188,7 +218,9 @@ inline bool offerNames (Shared* s, const char in[kNumChannels][kNameLen], int64_
 
 //==============================================================================
 // Sender: one per plug-in instance that publishes. Claim on the message thread,
-// write on the audio thread.
+// write on the audio thread. (396 Core 0.6.0: the slot index and the bus pointer are atomics, and release() waits for
+// a write in progress, so claim / release on the message thread and write() on the audio thread never race. The shared
+// memory layout is unchanged.)
 class Sender
 {
 public:
@@ -197,14 +229,14 @@ public:
     // Returns false if all slots are in use.
     bool claim (Shared* s, uint64_t ownerId, uint32_t sampleRate)
     {
-        bus = s;
-        if (bus == nullptr) return false;
-        if (slot >= 0) { setRate (sampleRate); return true; }
+        bus.store (s);
+        if (s == nullptr) return false;
+        if (slot.load() >= 0) { setRate (sampleRate); return true; }
         const int64_t now = nowMs();
         for (int pass = 0; pass < 2; ++pass)
             for (int i = 0; i < kSlots; ++i)
             {
-                Slot& sl = bus->slots[i];
+                Slot& sl = s->slots[i];
                 uint32_t expected = 0;
                 bool got = pass == 0 && sl.state.compare_exchange_strong (expected, 1u);
                 if (! got && pass == 1)
@@ -217,11 +249,14 @@ public:
                 }
                 if (got)
                 {
+                    // revision 2: forget what the slot held before, so a listener that is late hears silence
+                    // (and is told it is late) rather than an earlier owner's audio from the same timeline position
+                    clearTags (sl);
                     sl.channel.store (0);
                     sl.owner.store (ownerId);
                     sl.sampleRate.store (sampleRate);
                     sl.heartbeatMs.store (now);
-                    slot = i;
+                    slot.store (i);                 // last: the audio thread writes only into a slot that is ready
                     return true;
                 }
             }
@@ -229,39 +264,70 @@ public:
     }
     void release()
     {
-        if (bus != nullptr && slot >= 0)
+        // 396 Core 0.6.0: the slot index is taken away first, then release waits for a write that had already picked it
+        // up (writers), so the audio thread never writes into a slot after it is freed (another instance may claim it
+        // at once). The wait is one write() at most, a few microseconds, on the message thread.
+        const int s = slot.exchange (-1);
+        while (writers.load() != 0) std::this_thread::yield();
+        Shared* b = bus.load();
+        if (b != nullptr && s >= 0)
         {
-            Slot& sl = bus->slots[slot];
+            Slot& sl = b->slots[s];
             sl.channel.store (0);
             sl.owner.store (0);
             sl.state.store (0, std::memory_order_release);
         }
-        slot = -1;
     }
-    void setChannel (int ch) { if (bus && slot >= 0) bus->slots[slot].channel.store ((uint32_t) (ch >= 1 && ch <= kNumChannels ? ch : 0)); }
-    void setRate (uint32_t sr) { if (bus && slot >= 0) bus->slots[slot].sampleRate.store (sr); }
-    void heartbeat() { if (bus && slot >= 0) bus->slots[slot].heartbeatMs.store (nowMs()); }
-    bool active() const { return bus != nullptr && slot >= 0; }
-    int  slotIndex() const { return slot; }
+    void setChannel (int ch) { Shared* b = bus.load(); const int s = slot.load(); if (b && s >= 0) b->slots[s].channel.store ((uint32_t) (ch >= 1 && ch <= kNumChannels ? ch : 0)); }
+    // revision 2: a channel 1-24 or a bus key 25-30 (A B C D E V). Moving to another key forgets the ring,
+    // so listeners on the new key never get audio that was sent on the old one.
+    void setKey (int key)
+    {
+        Shared* b = bus.load(); const int s = slot.load();
+        if (! (b && s >= 0)) return;
+        const auto k = (uint32_t) (key >= 1 && key <= kNumKeys ? key : 0);
+        Slot& sl = b->slots[s];
+        if (sl.channel.load() == k) return;
+        sl.channel.store (0);
+        clearTags (sl);
+        sl.channel.store (k);
+    }
+    void setRate (uint32_t sr) { Shared* b = bus.load(); const int s = slot.load(); if (b && s >= 0) b->slots[s].sampleRate.store (sr); }
+    void heartbeat() { Shared* b = bus.load(); const int s = slot.load(); if (b && s >= 0) b->slots[s].heartbeatMs.store (nowMs()); }
+    bool active() const { return bus.load() != nullptr && slot.load() >= 0; }
+    int  slotIndex() const { return slot.load(); }
 
     // Audio thread: frames for timeline positions pos .. pos+n-1. R may equal L (mono).
+    // Wait-free: two atomic counter updates around the copy (release() waits for them on the message thread).
     void write (int64_t pos, const float* L, const float* R, int n) noexcept
     {
-        if (bus == nullptr || slot < 0) return;
-        Slot& sl = bus->slots[slot];
-        for (int i = 0; i < n; ++i)
+        writers.fetch_add (1);                       // before the slot is read: release() sees this writer
+        Shared* b = bus.load();
+        const int s = slot.load();
+        if (b != nullptr && s >= 0)
         {
-            const int64_t p = pos + i + kPosOffset;
-            const int idx = (int) (p & kMask);
-            sl.l[idx] = L[i];
-            sl.r[idx] = R[i];
-            sl.tag[idx].store ((uint32_t) (p >> kCapLog2) + 1u, std::memory_order_release);
+            Slot& sl = b->slots[s];
+            for (int i = 0; i < n; ++i)
+            {
+                const int64_t p = pos + i + kPosOffset;
+                const int idx = (int) (p & kMask);
+                sl.l[idx] = L[i];
+                sl.r[idx] = R[i];
+                sl.tag[idx].store ((uint32_t) (p >> kCapLog2) + 1u, std::memory_order_release);
+            }
         }
+        writers.fetch_sub (1);
     }
 
 private:
-    Shared* bus = nullptr;
-    int slot = -1;
+    static void clearTags (Slot& sl) noexcept
+    {
+        for (int i = 0; i < kCap; ++i) sl.tag[i].store (0u, std::memory_order_relaxed);
+        std::atomic_thread_fence (std::memory_order_release);
+    }
+    std::atomic<Shared*> bus { nullptr };
+    std::atomic<int> slot { -1 };
+    std::atomic<int> writers { 0 };                  // audio-thread writes in progress (0 or 1)
 };
 
 //==============================================================================
@@ -271,7 +337,8 @@ struct ReadResult
     int missing = 0;      // frames a live sender hadn't written yet (arrived too late)
 };
 
-// Audio thread: sums every live sender on `ch` for positions pos .. pos+n-1 into L/R
+// Audio thread: sums every live sender on `ch` (a channel 1-24 or, revision 2, a bus key 25-30)
+// for positions pos .. pos+n-1 into L/R
 // (overwrites L/R). `selfOwner` is skipped (no feedback).
 inline ReadResult read (Shared* s, int ch, int64_t pos, int n, uint32_t sampleRate, uint64_t selfOwner,
                         float* L, float* R) noexcept
@@ -279,7 +346,7 @@ inline ReadResult read (Shared* s, int ch, int64_t pos, int n, uint32_t sampleRa
     ReadResult res;
     std::memset (L, 0, sizeof (float) * (size_t) n);
     std::memset (R, 0, sizeof (float) * (size_t) n);
-    if (s == nullptr || ch < 1 || ch > kNumChannels) return res;
+    if (s == nullptr || ch < 1 || ch > kNumKeys) return res;
     const int64_t now = nowMs();
     for (int i = 0; i < kSlots; ++i)
     {
@@ -315,6 +382,20 @@ inline int countSenders (Shared* s, int ch, uint64_t selfOwner)
         Slot& sl = s->slots[i];
         if (sl.state.load() == 1u && (int) sl.channel.load() == ch && sl.owner.load() != selfOwner
             && now - sl.heartbeatMs.load() <= kStaleMs) ++c;
+    }
+    return c;
+}
+
+// 0.8.0: who else sends on a channel or bus key (their instance ids), e.g. for 396 Bus to stand by
+inline int otherSenders (Shared* s, int ch, uint64_t selfOwner, uint64_t* out, int maxOut)
+{
+    if (s == nullptr) return 0;
+    int c = 0; const int64_t now = nowMs();
+    for (int i = 0; i < kSlots && c < maxOut; ++i)
+    {
+        Slot& sl = s->slots[i];
+        if (sl.state.load() == 1u && (int) sl.channel.load() == ch && sl.owner.load() != selfOwner
+            && now - sl.heartbeatMs.load() <= kStaleMs) out[c++] = sl.owner.load();
     }
     return c;
 }

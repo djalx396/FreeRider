@@ -1,0 +1,25 @@
+Free Rider v0.5 - macOS 10.15 Catalina and later (Intel and Apple Silicon)
+
+BUILD ON GITHUB (repo djalx396/FreeRider)
+1. The build recipe is the same as v0.3.1's (macOS 10.15 Catalina and later). If you already pasted
+   that one, skip this step. Otherwise: on GitHub open .github/workflows/build.yml, click the pencil
+   (Edit), select all, paste build.yml, Commit changes.
+   (Uploading through the website never replaces files inside the hidden .github folder.)
+2. Upload the new source: Add file > Upload files, drag in everything inside this FreeRider folder
+   (Source, modules, Presets, tests, tools, CMakeLists.txt, README.md, CHANGELOG.md, INSTALL.txt),
+   Commit changes. Files from v0.3 still in the repo (Source/PluginProcessor.*, Source/PluginEditor.*, the
+   Ecosystem folder) are no longer used and can be deleted.
+3. Actions tab: wait for the green tick on the newest run (about 10-15 minutes), click it and
+   download FreeRider-macOS-build-N.
+
+INSTALL
+1. Quit your DAW.
+2. Copy "Free Rider.vst3" to       ~/Library/Audio/Plug-Ins/VST3/
+   Copy "Free Rider.component" to ~/Library/Audio/Plug-Ins/Components/
+   (Finder: Go > Go to Folder..., paste the path, Return. Replace the old ones.)
+3. Open Terminal, paste this line, press Return:
+   xattr -cr ~/Library/Audio/Plug-Ins/VST3/"Free Rider.vst3" ~/Library/Audio/Plug-Ins/Components/"Free Rider.component"
+4. Open the DAW and rescan plug-ins. The title reads "THE ECOSYSTEM | v0.5.1".
+
+Old sessions (v0.2 / v0.3) open with their settings: Duck From is now ECO > Key, Send To is ECO > Send,
+Align is ECO > Align, and the channel names are kept.
